@@ -1,0 +1,13 @@
+node_modules/
+dist/
+apps/frontend/dist/
+logs/
+*.log
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+session*.json
+.DS_Store
+Thumbs.db

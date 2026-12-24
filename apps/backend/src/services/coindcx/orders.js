@@ -1,0 +1,99 @@
+import crypto from "crypto";
+import axios from "axios";
+import { config } from "../../config/env.js";
+
+function signPayload(bodyObj) {
+  const payload = JSON.stringify(bodyObj);
+  const signature = crypto
+    .createHmac("sha256", config.coindcx.apiSecret)
+    .update(payload)
+    .digest("hex");
+  return { payload, signature };
+}
+
+async function signedPost(endpoint, bodyObj) {
+  const body = { ...bodyObj, timestamp: Date.now() };
+  const { payload, signature } = signPayload(body);
+  const { data } = await axios.post(`${config.coindcx.baseUrl}${endpoint}`, payload, {
+    headers: {
+      "Content-Type": "application/json",
+      "X-AUTH-APIKEY": config.coindcx.apiKey,
+      "X-AUTH-SIGNATURE": signature,
+    },
+    timeout: 10000,
+  });
+  return data;
+}
+
+export async function fetchActivePositions() {
+  return signedPost("/exchange/v1/derivatives/futures/positions", {});
+}
+
+export async function createFuturesOrder({ side, orderType, price, totalQuantity, leverage, marginCurrencyShortName = "INR" }) {
+  if (!config.tradingEnabled) {
+    return { skipped: true, reason: "TRADING_ENABLED_FALSE" };
+  }
+  return signedPost("/exchange/v1/derivatives/futures/orders/create", {
+    order: {
+      side, // "buy" | "sell"
+      pair: config.coindcx.symbol, // e.g. "B-XAU_USDT"
+      order_type: orderType, // "market_order" | "limit_order"
+      price: orderType === "limit_order" ? String(price) : undefined,
+      total_quantity: Number(totalQuantity),
+      leverage: Number(leverage),
+      margin_currency_short_name: marginCurrencyShortName,
+      time_in_force: orderType === "limit_order" ? "good_till_cancel" : undefined,
+    },
+  });
+}
+
+export async function setPositionTpsl({ positionId, stopLossPrice, takeProfitPrice }) {
+  if (!config.tradingEnabled) {
+    return { skipped: true, reason: "TRADING_ENABLED_FALSE" };
+  }
+  return signedPost("/exchange/v1/derivatives/futures/positions/create_tpsl", {
+    id: positionId,
+    stop_loss_price: stopLossPrice,
+    take_profit_price: takeProfitPrice,
+  });
+}
+export async function hasOpenPosition(pair) {
+  const positions = await fetchActivePositions();
+  if (!Array.isArray(positions)) return { open: false, positions: [] };
+  const active = positions.filter(
+    (p) => (!pair || p.pair === pair) && Math.abs(Number(p.active_pos || 0)) > 0
+  );
+  return { open: active.length > 0, positions: active };
+}
+
+export async function closePositionMarket({ pair = config.coindcx.symbol, fraction = 1 } = {}) {
+  if (!config.tradingEnabled) {
+    return { skipped: true, reason: "TRADING_ENABLED_FALSE", fraction };
+  }
+  const { open, positions } = await hasOpenPosition(pair);
+  if (!open || !positions.length) {
+    return { ok: false, reason: "NO_OPEN_POSITION" };
+  }
+  const pos = positions[0];
+  const activeQty = Number(pos.active_pos || 0);
+  const absQty = Math.abs(activeQty);
+  const closeSide = activeQty > 0 ? "sell" : "buy";
+  const rawQty = absQty * Math.min(Math.max(Number(fraction), 0.1), 1);
+  const closeQty = Number((Math.floor(rawQty * 1000) / 1000).toFixed(3));
+
+  if (closeQty < 0.002) {
+    return { ok: false, reason: `CLOSE_QTY_BELOW_MIN (${closeQty})` };
+  }
+
+  return signedPost("/exchange/v1/derivatives/futures/orders/create", {
+    order: {
+      side: closeSide,
+      pair,
+      order_type: "market_order",
+      total_quantity: closeQty,
+      leverage: config.risk.leverage,
+      margin_currency_short_name: "INR",
+      reduce_only: true,
+    },
+  });
+}

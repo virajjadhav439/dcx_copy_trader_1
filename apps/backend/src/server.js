@@ -1,0 +1,288 @@
+import http from "http";
+import path from "path";
+import fs from "fs";
+import { fileURLToPath } from "url";
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import { Server } from "socket.io";
+import { config } from "./config/env.js";
+import { connectMongo } from "./config/db.js";
+import { Signal } from "./models/Signal.js";
+import { startTelegramListener } from "./services/telegram/listener.js";
+import { parseTelegramMessage } from "./services/deepseek/parser.js";
+import { computeOffset, validateSignal, buildLayerPlan } from "./engine/executionEngine.js";
+import { executeTwoLayerPlan } from "./engine/executor.js";
+import { closePositionMarket } from "./services/coindcx/orders.js";
+import { fetchFuturesWallets } from "./services/coindcx/client.js";
+import { getMarketOffset } from "./services/market/offsetService.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.resolve(__dirname, "../../frontend/dist");
+
+const app = express();
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(cors());
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+const executionLocks = new Map();
+const recentEntryFingerprints = new Map(); // key -> timestampMs
+const ENTRY_COOLDOWN_MS = 10 * 60 * 1000;
+
+async function withSymbolLock(symbol, fn) {
+  const prev = executionLocks.get(symbol) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  executionLocks.set(symbol, chained);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (executionLocks.get(symbol) === chained) {
+      executionLocks.delete(symbol);
+    }
+  }
+}
+
+const runtimeState = {
+  telegramConnected: false,
+  mongoConnected: false,
+  tradingEnabled: config.tradingEnabled,
+  killSwitch: false,
+  lastHeartbeat: null,
+  lastMessage: null,
+  latestOffset: null,
+  futuresBalance: { available: null, locked: null, currency: "INR", updatedAt: null },
+};
+
+app.get("/api/status", async (_req, res) => {
+  const recent = await Signal.find().sort({ createdAt: -1 }).limit(30).lean();
+  res.json({ state: runtimeState, signals: recent });
+});
+
+app.get("/api/offset", async (_req, res) => {
+  const info = await getMarketOffset();
+  runtimeState.latestOffset = info;
+  res.json(info);
+});
+
+app.post("/api/kill-switch", (req, res) => {
+  runtimeState.killSwitch = Boolean(req.body?.enabled);
+  io.emit("state:update", runtimeState);
+  res.json({ killSwitch: runtimeState.killSwitch });
+});
+
+if (fs.existsSync(path.join(distDir, "index.html"))) {
+  app.use(express.static(distDir));
+  app.get(/.*/, (_req, res) => {
+    res.sendFile(path.join(distDir, "index.html"));
+  });
+}
+
+async function handleIncomingTelegram(payload) {
+  const exists = await Signal.findOne({ telegramMsgId: payload.telegramMsgId }).lean();
+  if (exists) return;
+
+  const doc = await Signal.create({ ...payload, status: "RECEIVED" });
+  runtimeState.lastMessage = {
+    id: doc.telegramMsgId,
+    at: doc.messageDate,
+    preview: doc.rawText.slice(0, 120),
+  };
+  io.emit("signal:new", doc);
+
+  try {
+    const parsed = await parseTelegramMessage(doc.rawText);
+    doc.messageType = parsed?.message_type || "UNKNOWN";
+    doc.parsed = parsed;
+    doc.status = "PARSED";
+
+    const isFullClose =
+      doc.messageType === "CLOSE_FULL" ||
+      doc.messageType === "FULL_CLOSE" ||
+      doc.messageType === "IMMEDIATE_CLOSE";
+
+    if (isFullClose) {
+      await withSymbolLock(config.coindcx.symbol, async () => {
+        const closeRes = await closePositionMarket({ pair: config.coindcx.symbol, fraction: 1 });
+        doc.status = closeRes?.skipped ? "CLOSE_SKIPPED" : "CLOSED_FULL";
+        doc.exchangeOrders = [{ layer: "CLOSE_FULL", fraction: 1, response: closeRes }];
+        doc.rejectionReason = closeRes?.skipped ? closeRes.reason : null;
+        await doc.save();
+        io.emit("signal:update", doc);
+      });
+      return;
+    }
+
+    if (doc.messageType !== "NEW_SIGNAL") {
+      doc.status = "IGNORED";
+      doc.rejectionReason = `NON_ENTRY_TYPE_${doc.messageType}`;
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+
+    const validation = validateSignal(parsed, config);
+    if (!validation.ok) {
+      doc.status = "REJECTED";
+      doc.rejectionReason = validation.reason;
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+
+    const fingerprint = `${parsed.symbol || "XAUUSD"}:${parsed.direction}:${parsed.entry?.min}:${parsed.entry?.max}:${parsed.stop_loss}`;
+    const lastSeen = recentEntryFingerprints.get(fingerprint) || 0;
+    if (Date.now() - lastSeen < ENTRY_COOLDOWN_MS) {
+      doc.status = "REJECTED";
+      doc.rejectionReason = "DUPLICATE_SIGNAL_COOLDOWN";
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+
+    await withSymbolLock(config.coindcx.symbol, async () => {
+      const marketOffset = await getMarketOffset();
+      runtimeState.latestOffset = marketOffset;
+      const offset = marketOffset.offset;
+
+      let capital = config.risk.fallbackCapital;
+      try {
+        const wallets = await fetchFuturesWallets();
+        const inrWallet = Array.isArray(wallets)
+          ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
+          : null;
+        if (inrWallet && Number(inrWallet.balance) > 0) capital = Number(inrWallet.balance);
+      } catch {
+        // keep fallback capital
+      }
+
+      const adjustedEntry = {
+        min: Number((parsed.entry.min + offset).toFixed(2)),
+        max: Number((parsed.entry.max + offset).toFixed(2)),
+      };
+
+      doc.offsetApplied = offset;
+      doc.selectedTp = Number((validation.selectedTp + offset).toFixed(2));
+      doc.layerPlan = buildLayerPlan(capital, config.risk, parsed.direction, adjustedEntry, offset);
+      doc.status = "VALIDATED";
+
+      const execResult = await executeTwoLayerPlan({
+        doc,
+        parsed,
+        offset,
+        runtimeState,
+      });
+
+      doc.exchangeOrders = execResult.orders || [];
+      if (execResult.status) doc.status = execResult.status;
+      doc.rejectionReason = execResult.reason || null;
+
+      if (execResult.ok || execResult.status === "POSITION_ALREADY_OPEN") {
+        recentEntryFingerprints.set(fingerprint, Date.now());
+      }
+
+      await doc.save();
+      io.emit("signal:update", doc);
+    });
+  } catch (err) {
+    doc.status = "REJECTED";
+    doc.rejectionReason = `PIPELINE_ERROR: ${err.message}`;
+    await doc.save();
+    io.emit("signal:update", doc);
+  }
+}
+
+async function boot() {
+  await connectMongo();
+  runtimeState.mongoConnected = true;
+
+  await startTelegramListener(handleIncomingTelegram);
+  runtimeState.telegramConnected = true;
+
+  const refreshOffset = async () => {
+    try {
+      runtimeState.latestOffset = await getMarketOffset();
+    } catch {
+      // ignore transient feed error
+    }
+  };
+  await refreshOffset();
+
+  const refreshBalance = async () => {
+    try {
+      const wallets = await fetchFuturesWallets();
+      const inrWallet = Array.isArray(wallets)
+        ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
+        : null;
+      if (inrWallet) {
+        runtimeState.futuresBalance = {
+          available: Number(inrWallet.balance ?? inrWallet.available_balance ?? 0),
+          locked: Number(inrWallet.locked_balance ?? 0),
+          currency: "INR",
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    } catch {
+      // keep last known balance
+    }
+  };
+  await refreshBalance();
+  setInterval(refreshBalance, 15000);
+  let offsetBusy = false;
+  setInterval(async () => {
+    if (offsetBusy) return;
+    offsetBusy = true;
+    try {
+      await refreshOffset();
+
+  const refreshBalance = async () => {
+    try {
+      const wallets = await fetchFuturesWallets();
+      const inrWallet = Array.isArray(wallets)
+        ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
+        : null;
+      if (inrWallet) {
+        runtimeState.futuresBalance = {
+          available: Number(inrWallet.balance ?? inrWallet.available_balance ?? 0),
+          locked: Number(inrWallet.locked_balance ?? 0),
+          currency: "INR",
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    } catch {
+      // keep last known balance
+    }
+  };
+  await refreshBalance();
+  setInterval(refreshBalance, 15000);
+    } finally {
+      offsetBusy = false;
+    }
+  }, 500);
+
+  setInterval(() => {
+    runtimeState.lastHeartbeat = new Date().toISOString();
+    io.emit("heartbeat", { at: runtimeState.lastHeartbeat, state: runtimeState });
+  }, 15000);
+
+  server.listen(config.port, () => {
+    console.log(`DCX Copy Trader 1 listening on http://localhost:${config.port}`);
+  });
+}
+
+boot().catch((err) => {
+  console.error("Boot failed:", err.message);
+  process.exit(1);
+});
+
+
+
+
+
