@@ -60,8 +60,14 @@ export async function setPositionTpsl({ positionId, stopLossPrice, takeProfitPri
   }
   return signedPost("/exchange/v1/derivatives/futures/positions/create_tpsl", {
     id: positionId,
-    stop_loss_price: sl,
-    take_profit_price: tp,
+    take_profit: {
+      stop_price: String(tp),
+      order_type: "take_profit_market",
+    },
+    stop_loss: {
+      stop_price: String(sl),
+      order_type: "stop_market",
+    },
   });
 }
 export async function hasOpenPosition(pair) {
@@ -119,3 +125,4 @@ export async function closePositionMarket({ pair = config.coindcx.symbol, fracti
     },
   });
 }
+
