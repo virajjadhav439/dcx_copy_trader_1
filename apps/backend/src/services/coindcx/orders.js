@@ -26,7 +26,9 @@ async function signedPost(endpoint, bodyObj) {
 }
 
 export async function fetchActivePositions() {
-  return signedPost("/exchange/v1/derivatives/futures/positions", {});
+  return signedPost("/exchange/v1/derivatives/futures/positions", {
+    margin_currency_short_name: ["INR"],
+  });
 }
 
 export async function createFuturesOrder({ side, orderType, price, totalQuantity, leverage, marginCurrencyShortName = "INR" }) {
@@ -58,11 +60,24 @@ export async function setPositionTpsl({ positionId, stopLossPrice, takeProfitPri
   });
 }
 export async function hasOpenPosition(pair) {
-  const positions = await fetchActivePositions();
-  if (!Array.isArray(positions)) return { open: false, positions: [] };
-  const active = positions.filter(
-    (p) => (!pair || p.pair === pair) && Math.abs(Number(p.active_pos || 0)) > 0
-  );
+  const raw = await fetchActivePositions();
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.positions)
+      ? raw.positions
+      : Array.isArray(raw?.data)
+        ? raw.data
+        : [];
+
+  const norm = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const target = norm(pair);
+
+  const active = list.filter((p) => {
+    const posPair = norm(p?.pair || p?.symbol || p?.market);
+    const qty = Number(p?.active_pos ?? p?.size ?? 0);
+    return (!target || posPair.includes(target) || target.includes(posPair)) && Math.abs(qty) > 0;
+  });
+
   return { open: active.length > 0, positions: active };
 }
 
@@ -79,7 +94,10 @@ export async function closePositionMarket({ pair = config.coindcx.symbol, fracti
   const absQty = Math.abs(activeQty);
   const closeSide = activeQty > 0 ? "sell" : "buy";
   const rawQty = absQty * Math.min(Math.max(Number(fraction), 0.1), 1);
-  const closeQty = Number((Math.floor(rawQty * 1000) / 1000).toFixed(3));
+  const closeQty =
+    fraction >= 1
+      ? Number(absQty.toFixed(3))
+      : Number((Math.floor(rawQty * 1000) / 1000).toFixed(3));
 
   if (closeQty < 0.002) {
     return { ok: false, reason: `CLOSE_QTY_BELOW_MIN (${closeQty})` };
@@ -91,9 +109,8 @@ export async function closePositionMarket({ pair = config.coindcx.symbol, fracti
       pair,
       order_type: "market_order",
       total_quantity: closeQty,
-      leverage: config.risk.leverage,
-      margin_currency_short_name: "INR",
-      reduce_only: true,
+      leverage: Number(pos.leverage || config.risk.leverage),
+      margin_currency_short_name: pos.margin_currency_short_name || "INR",
     },
   });
 }

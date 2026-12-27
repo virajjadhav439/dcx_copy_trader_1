@@ -29,7 +29,7 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 const executionLocks = new Map();
-const recentEntryFingerprints = new Map(); // key -> timestampMs
+const recentEntryFingerprints = new Map();
 const ENTRY_COOLDOWN_MS = 10 * 60 * 1000;
 
 async function withSymbolLock(symbol, fn) {
@@ -61,6 +61,25 @@ const runtimeState = {
   futuresBalance: { available: null, locked: null, currency: "INR", updatedAt: null },
 };
 
+async function refreshBalance(runtimeStateRef) {
+  try {
+    const wallets = await fetchFuturesWallets();
+    const inrWallet = Array.isArray(wallets)
+      ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
+      : null;
+    if (inrWallet) {
+      runtimeStateRef.futuresBalance = {
+        available: Number(inrWallet.balance ?? inrWallet.available_balance ?? 0),
+        locked: Number(inrWallet.locked_balance ?? 0),
+        currency: "INR",
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  } catch {
+    // keep last known balance
+  }
+}
+
 app.get("/api/status", async (_req, res) => {
   const recent = await Signal.find().sort({ createdAt: -1 }).limit(30).lean();
   res.json({ state: runtimeState, signals: recent });
@@ -76,6 +95,38 @@ app.post("/api/kill-switch", (req, res) => {
   runtimeState.killSwitch = Boolean(req.body?.enabled);
   io.emit("state:update", runtimeState);
   res.json({ killSwitch: runtimeState.killSwitch });
+});
+
+app.post("/api/position/close", async (req, res) => {
+  const rawFraction = req.body?.fraction ?? req.body?.pct ?? 1;
+  const fraction = Number(rawFraction > 1 ? rawFraction / 100 : rawFraction);
+  const requestedPair = req.body?.pair || req.body?.symbol || config.coindcx.symbol;
+  const pair = requestedPair === "XAU-USDT" ? config.coindcx.symbol : requestedPair;
+
+  if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1) {
+    return res.status(400).json({ ok: false, error: "INVALID_FRACTION" });
+  }
+
+  try {
+    const result = await withSymbolLock(pair, async () => {
+      return closePositionMarket({ pair, fraction });
+    });
+
+    if (result?.skipped) {
+      return res.status(409).json({ ok: false, error: result.reason, result });
+    }
+    if (result?.ok === false) {
+      return res.status(400).json({ ok: false, error: result.reason || "CLOSE_REJECTED", result });
+    }
+
+    await refreshBalance(runtimeState);
+    io.emit("state:update", runtimeState);
+    return res.json({ ok: true, pair, fraction, exchange: result });
+  } catch (err) {
+    const detail = err?.response?.data || err?.message || "CLOSE_FAILED";
+    console.error("[api] /api/position/close failed:", detail);
+    return res.status(500).json({ ok: false, error: detail });
+  }
 });
 
 if (fs.existsSync(path.join(distDir, "index.html"))) {
@@ -214,58 +265,22 @@ async function boot() {
     }
   };
   await refreshOffset();
+  await refreshBalance(runtimeState);
 
-  const refreshBalance = async () => {
-    try {
-      const wallets = await fetchFuturesWallets();
-      const inrWallet = Array.isArray(wallets)
-        ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
-        : null;
-      if (inrWallet) {
-        runtimeState.futuresBalance = {
-          available: Number(inrWallet.balance ?? inrWallet.available_balance ?? 0),
-          locked: Number(inrWallet.locked_balance ?? 0),
-          currency: "INR",
-          updatedAt: new Date().toISOString(),
-        };
-      }
-    } catch {
-      // keep last known balance
-    }
-  };
-  await refreshBalance();
-  setInterval(refreshBalance, 15000);
+  setInterval(() => {
+    void refreshBalance(runtimeState);
+  }, 15000);
+
   let offsetBusy = false;
   setInterval(async () => {
     if (offsetBusy) return;
     offsetBusy = true;
     try {
       await refreshOffset();
-
-  const refreshBalance = async () => {
-    try {
-      const wallets = await fetchFuturesWallets();
-      const inrWallet = Array.isArray(wallets)
-        ? wallets.find((w) => w.currency_short_name === "INR" || w.currency === "INR")
-        : null;
-      if (inrWallet) {
-        runtimeState.futuresBalance = {
-          available: Number(inrWallet.balance ?? inrWallet.available_balance ?? 0),
-          locked: Number(inrWallet.locked_balance ?? 0),
-          currency: "INR",
-          updatedAt: new Date().toISOString(),
-        };
-      }
-    } catch {
-      // keep last known balance
-    }
-  };
-  await refreshBalance();
-  setInterval(refreshBalance, 15000);
     } finally {
       offsetBusy = false;
     }
-  }, 500);
+  }, 2000);
 
   setInterval(() => {
     runtimeState.lastHeartbeat = new Date().toISOString();
@@ -281,8 +296,3 @@ boot().catch((err) => {
   console.error("Boot failed:", err.message);
   process.exit(1);
 });
-
-
-
-
-
