@@ -53,10 +53,15 @@ export async function setPositionTpsl({ positionId, stopLossPrice, takeProfitPri
   if (!config.tradingEnabled) {
     return { skipped: true, reason: "TRADING_ENABLED_FALSE" };
   }
+  const sl = Number(stopLossPrice);
+  const tp = Number(takeProfitPrice);
+  if (!positionId || !Number.isFinite(sl) || sl <= 0 || !Number.isFinite(tp) || tp <= 0) {
+    return { ok: false, reason: "INVALID_TPSL_PRICES", stopLossPrice: sl, takeProfitPrice: tp };
+  }
   return signedPost("/exchange/v1/derivatives/futures/positions/create_tpsl", {
     id: positionId,
-    stop_loss_price: stopLossPrice,
-    take_profit_price: takeProfitPrice,
+    stop_loss_price: sl,
+    take_profit_price: tp,
   });
 }
 export async function hasOpenPosition(pair) {
