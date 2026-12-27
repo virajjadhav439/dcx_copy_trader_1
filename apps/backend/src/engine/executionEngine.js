@@ -30,14 +30,18 @@ export function validateSignal(parsed, config) {
   return { ok: true, selectedTp: tpCheck.tp };
 }
 
-export function buildLayerPlan(capital, risk, direction, adjustedEntry, offset) {
+export function buildLayerPlan(capital, risk, direction, adjustedEntry, _offset = 0) {
   const totalMargin = capital * (risk.isolatedMarginPercent / 100);
   const layer1Margin = totalMargin * (risk.firstLayerPercent / 100);
   const layer2Margin = totalMargin * (risk.secondLayerPercent / 100);
-  const layer2Price = direction === "SELL"
-    ? Number((adjustedEntry.min + offset).toFixed(2))
-    : Number((adjustedEntry.max + offset).toFixed(2));
-  return { totalMargin, layer1: { type: "MARKET", margin: layer1Margin }, layer2: { type: "LIMIT", margin: layer2Margin, price: layer2Price } };
+  const layer2Price =
+    direction === "SELL"
+      ? Number(adjustedEntry.min.toFixed(2))
+      : Number(adjustedEntry.max.toFixed(2));
+
+  return {
+    totalMargin,
+    layer1: { type: "MARKET", margin: layer1Margin },
+    layer2: { type: "LIMIT", margin: layer2Margin, price: layer2Price },
+  };
 }
-
-

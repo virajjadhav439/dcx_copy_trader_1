@@ -1,11 +1,10 @@
 import { config } from "../config/env.js";
 import { hasOpenPosition, createFuturesOrder, setPositionTpsl } from "../services/coindcx/orders.js";
 
-// Real CoinDCX UI/execution constraints for B-XAU_USDT (Isolated, 90x, INR margin)
 const PRICE_INC = 0.01;
 const QTY_INC = 0.001;
-const MIN_ORDER_QTY = 0.002; // UI rejects <= 0.002 XAU ("should be more than 0.002 XAU")
-const MIN_LAYER_MARGIN_INR = 9; // ~0.002 XAU at 90x leverage
+const MIN_ORDER_QTY = 0.002;
+const MIN_LAYER_MARGIN_INR = 9;
 
 function roundToStep(value, step, mode = "floor") {
   const factor = Math.round(1 / step);
@@ -13,6 +12,25 @@ function roundToStep(value, step, mode = "floor") {
   const rounded =
     mode === "round" ? Math.round(scaled) : mode === "ceil" ? Math.ceil(scaled) : Math.floor(scaled);
   return Number((rounded / factor).toFixed(step.toString().split(".")[1]?.length || 0));
+}
+
+function isOrderAccepted(res) {
+  if (!res || res.skipped) return false;
+  if (res.status === "error" || res.error) return false;
+  if (Array.isArray(res)) return res.length > 0 && !res[0]?.error;
+  return Boolean(res.id || res.order_id || res.data?.id);
+}
+
+async function waitForPositionId(pair, attempts = 4, delayMs = 750) {
+  for (let i = 0; i < attempts; i++) {
+    const pos = await hasOpenPosition(pair);
+    const id = pos.positions?.[0]?.id;
+    if (id) return id;
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return null;
 }
 
 export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState }) {
@@ -33,7 +51,7 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
   const adjustedTp = roundToStep(doc.selectedTp, PRICE_INC, "round");
 
   const refPrice = roundToStep(Number(plan.layer2?.price || parsed.entry.min + offset), PRICE_INC, "round");
-  const leverage = config.risk.leverage;
+  const leverage = Number(config.risk.leverage);
   const usdtInrRate = Number(process.env.USDT_INR_RATE || 106);
 
   const layer1Qty = roundToStep(((plan.layer1.margin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
@@ -57,24 +75,14 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
 
   const results = [];
 
-  // Layer 1: Market order (50% of isolated margin)
   const l1Res = await createFuturesOrder({
     side,
     orderType: "market_order",
     totalQuantity: layer1Qty,
     leverage,
+    marginCurrencyShortName: "INR",
   });
   results.push({ layer: 1, type: "MARKET", qty: layer1Qty, response: l1Res });
-
-  // Layer 2: Limit order (50% of isolated margin)
-  const l2Res = await createFuturesOrder({
-    side,
-    orderType: "limit_order",
-    price: refPrice,
-    totalQuantity: layer2Qty,
-    leverage,
-  });
-  results.push({ layer: 2, type: "LIMIT", price: refPrice, qty: layer2Qty, response: l2Res });
 
   if (!config.tradingEnabled) {
     return {
@@ -86,9 +94,26 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
     };
   }
 
-  // CoinDCX requires an active position before calling create_tpsl
-  const afterPos = await hasOpenPosition(config.coindcx.symbol);
-  const positionId = afterPos.positions?.[0]?.id;
+  if (!isOrderAccepted(l1Res)) {
+    return {
+      ok: false,
+      status: "ENTRY_FAILED",
+      reason: "LAYER1_MARKET_REJECTED",
+      orders: results,
+    };
+  }
+
+  const l2Res = await createFuturesOrder({
+    side,
+    orderType: "limit_order",
+    price: refPrice,
+    totalQuantity: layer2Qty,
+    leverage,
+    marginCurrencyShortName: "INR",
+  });
+  results.push({ layer: 2, type: "LIMIT", price: refPrice, qty: layer2Qty, response: l2Res });
+
+  const positionId = await waitForPositionId(config.coindcx.symbol);
   if (!positionId) {
     return {
       ok: false,
@@ -113,5 +138,3 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
     tpsl: { stopLoss: adjustedSl, takeProfit: adjustedTp, verified: true, response: tpslRes },
   };
 }
-
-
