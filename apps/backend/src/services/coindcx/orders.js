@@ -126,3 +126,28 @@ export async function closePositionMarket({ pair = config.coindcx.symbol, fracti
   });
 }
 
+export async function updateOpenPositionTpsl({ pair = config.coindcx.symbol, stopLossPrice, takeProfitPrice }) {
+  if (!config.tradingEnabled) {
+    return { skipped: true, reason: "TRADING_ENABLED_FALSE" };
+  }
+  const { open, positions } = await hasOpenPosition(pair);
+  if (!open || !positions.length) {
+    return { ok: false, reason: "NO_OPEN_POSITION" };
+  }
+  const pos = positions[0];
+  const positionId = pos?.id || pos?.position_id;
+  if (!positionId) {
+    return { ok: false, reason: "MISSING_POSITION_ID" };
+  }
+
+  const currentTp = Number(pos?.take_profit_price ?? pos?.tp_price ?? 0);
+  const currentSl = Number(pos?.stop_loss_price ?? pos?.sl_price ?? 0);
+  const finalTp = takeProfitPrice ?? (currentTp > 0 ? currentTp : undefined);
+  const finalSl = stopLossPrice ?? (currentSl > 0 ? currentSl : undefined);
+
+  return setPositionTpsl({
+    positionId,
+    stopLossPrice: finalSl,
+    takeProfitPrice: finalTp,
+  });
+}

@@ -13,7 +13,7 @@ import { startTelegramListener } from "./services/telegram/listener.js";
 import { parseTelegramMessage } from "./services/deepseek/parser.js";
 import { computeOffset, validateSignal, buildLayerPlan } from "./engine/executionEngine.js";
 import { executeTwoLayerPlan } from "./engine/executor.js";
-import { closePositionMarket } from "./services/coindcx/orders.js";
+import { closePositionMarket,updateOpenPositionTpsl,hasOpenPosition } from "./services/coindcx/orders.js";
 import { fetchFuturesWallets } from "./services/coindcx/client.js";
 import { getMarketOffset } from "./services/market/offsetService.js";
 
@@ -171,6 +171,42 @@ async function handleIncomingTelegram(payload) {
       return;
     }
 
+    if (doc.messageType === "TP_UPDATE" || doc.messageType === "SL_UPDATE") {
+      const offsetInfo = runtimeState.latestOffset || (await getMarketOffset());
+      const offset = Number(offsetInfo?.offset || 0);
+      const nextTp =
+        doc.messageType === "TP_UPDATE" && Array.isArray(parsed?.take_profits) && parsed.take_profits.length
+          ? Number((parsed.take_profits[parsed.take_profits.length - 1] + offset).toFixed(2))
+          : undefined;
+      const nextSl =
+        doc.messageType === "SL_UPDATE" && typeof parsed?.stop_loss === "number"
+          ? Number((parsed.stop_loss + offset).toFixed(2))
+          : undefined;
+
+      await withSymbolLock(config.coindcx.symbol, async () => {
+        const res = await updateOpenPositionTpsl({
+          pair: config.coindcx.symbol,
+          takeProfitPrice: nextTp,
+          stopLossPrice: nextSl,
+        });
+        doc.status = res?.ok ? "TPSL_UPDATED" : "TPSL_UPDATE_SKIPPED";
+        doc.rejectionReason = res?.ok ? null : res?.reason || "TPSL_UPDATE_FAILED";
+        doc.exchangeOrders = [{ layer: doc.messageType, response: res }];
+        await doc.save();
+        io.emit("signal:update", doc);
+      });
+      return;
+    }
+
+    if (doc.messageType === "CANCEL_SIGNAL") {
+      const { open } = await hasOpenPosition(config.coindcx.symbol);
+      doc.status = open ? "CANCEL_IGNORED_OPEN_POS" : "CANCELLED";
+      doc.rejectionReason = open ? "POSITION_ALREADY_OPEN" : null;
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+    
     if (doc.messageType !== "NEW_SIGNAL") {
       doc.status = "IGNORED";
       doc.rejectionReason = `NON_ENTRY_TYPE_${doc.messageType}`;
