@@ -3,7 +3,19 @@ import { config } from "../../config/env.js";
 import { computeOffset } from "../../engine/executionEngine.js";
 
 let cachedSpot = { price: null, source: "fallback_static", fetchedAt: 0 };
-const SPOT_TTL_MS = 15000; // keep free spot XAU/USD feed from rate-limiting
+const SPOT_TTL_MS = 15000;
+
+function extractPrices(side) {
+  if (!side) return [];
+  if (Array.isArray(side)) {
+    return side
+      .map((row) => (Array.isArray(row) ? Number(row[0]) : Number(row?.price)))
+      .filter((n) => Number.isFinite(n) && n > 0);
+  }
+  return Object.keys(side)
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n > 0);
+}
 
 export async function fetchCoinDCXGoldPrice() {
   const pair = config.coindcx.symbol || "B-XAU_USDT";
@@ -12,11 +24,13 @@ export async function fetchCoinDCXGoldPrice() {
       `https://public.coindcx.com/market_data/v3/orderbook/${pair}-futures/10`,
       { timeout: 3000 }
     );
-    const asks = Object.keys(data?.asks || {}).map(Number).filter(Number.isFinite);
-    const bids = Object.keys(data?.bids || {}).map(Number).filter(Number.isFinite);
+    const asks = extractPrices(data?.asks);
+    const bids = extractPrices(data?.bids);
     if (asks.length && bids.length) {
       const mid = (Math.min(...asks) + Math.max(...bids)) / 2;
-      return { price: Number(mid.toFixed(2)), source: "coindcx_orderbook_mid" };
+      if (Number.isFinite(mid) && mid > 0) {
+        return { price: Number(mid.toFixed(2)), source: "coindcx_orderbook_mid" };
+      }
     }
   } catch {
     // fallback below
@@ -27,7 +41,7 @@ export async function fetchCoinDCXGoldPrice() {
     ? data.find((t) => t.market === "XAUUSDT" || t.market === pair)
     : null;
   const price = Number(match?.last_price || 0);
-  return { price: Number.isFinite(price) ? price : 0, source: "coindcx_ticker" };
+  return { price: Number.isFinite(price) && price > 0 ? price : 0, source: "coindcx_ticker" };
 }
 
 export async function fetchSpotGoldPrice(force = false) {
