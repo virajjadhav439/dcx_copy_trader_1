@@ -50,7 +50,12 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
   const adjustedSl = roundToStep(parsed.stop_loss + offset, PRICE_INC, "round");
   const adjustedTp = roundToStep(doc.selectedTp, PRICE_INC, "round");
 
-  const refPrice = roundToStep(Number(plan.layer2?.price || parsed.entry.min + offset), PRICE_INC, "round");
+  const anchorEntry =
+    parsed.direction === "SELL"
+      ? Number(parsed.entry.min) + offset
+      : Number(parsed.entry.max) + offset;
+  const refPrice = roundToStep(Number(plan.layer2?.price || anchorEntry), PRICE_INC, "round");
+
   const leverage = Number(config.risk.leverage);
   const usdtInrRate = Number(process.env.USDT_INR_RATE || 106);
 
@@ -124,17 +129,22 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
     };
   }
 
+  const validTp =
+    (side === "sell" && adjustedTp < refPrice) || (side === "buy" && adjustedTp > refPrice)
+      ? adjustedTp
+      : undefined;
+
   const tpslRes = await setPositionTpsl({
     positionId,
     stopLossPrice: adjustedSl,
-    takeProfitPrice: adjustedTp,
+    ...(validTp !== undefined ? { takeProfitPrice: validTp } : {}),
   });
 
   return {
     ok: true,
-    status: "SL_TP_VERIFIED",
-    reason: null,
+    status: validTp !== undefined ? "SL_TP_VERIFIED" : "SL_ONLY_TP_SKIPPED",
+    reason: validTp !== undefined ? null : "TP_SIDE_MISMATCH_SKIPPED",
     orders: results,
-    tpsl: { stopLoss: adjustedSl, takeProfit: adjustedTp, verified: true, response: tpslRes },
+    tpsl: { stopLoss: adjustedSl, takeProfit: validTp ?? null, verified: true, response: tpslRes },
   };
 }
