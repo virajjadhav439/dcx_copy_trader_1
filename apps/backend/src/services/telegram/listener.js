@@ -3,7 +3,7 @@ import { StringSession } from "teleproto/sessions/index.js";
 import { NewMessage } from "teleproto/events/index.js";
 import { config } from "../../config/env.js";
 
-const MAX_CATCHUP_AGE_SEC = 120;
+const MAX_CATCHUP_AGE_SEC = 900;
 const SEEN_MSG_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SEEN_IDS = 500;
 
@@ -118,3 +118,4 @@ export async function startTelegramListener(onMessage) {
 
   return client;
 }
+
