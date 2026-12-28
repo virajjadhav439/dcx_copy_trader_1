@@ -17,6 +17,21 @@ import { closePositionMarket, updateOpenPositionTpsl, hasOpenPosition } from "./
 import { fetchFuturesWallets } from "./services/coindcx/client.js";
 import { getMarketOffset } from "./services/market/offsetService.js";
 
+import { execFile } from "child_process";
+
+function notifyTradePunch(title, message) {
+  const safeTitle = String(title || "DCX Copy Trader").replace(/'/g, "''");
+  const safeMsg = String(message || "").replace(/'/g, "''");
+  const ps = `
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    $tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+    $nodes = $tpl.GetElementsByTagName('text')
+    $nodes.Item(0).AppendChild($tpl.CreateTextNode('${safeTitle}')) | Out-Null
+    $nodes.Item(1).AppendChild($tpl.CreateTextNode('${safeMsg}')) | Out-Null
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DCX-Copy-Trader-1').Show([Windows.UI.Notifications.ToastNotification]::new($tpl))
+  `;
+  execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], () => {});
+}
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, "../../frontend/dist");
 
@@ -193,7 +208,11 @@ async function handleIncomingTelegram(payload) {
   io.emit("signal:new", doc);
 
   try {
+    const tParse0 = Date.now();
     const parsed = await parseTelegramMessage(doc.rawText);
+    const parseMs = Date.now() - tParse0;
+    const tgAgeMs = doc.messageDate ? Date.now() - new Date(doc.messageDate).getTime() : -1;
+    console.log(`[tg] msg=${doc.telegramMsgId} type=${parsed?.message_type || "UNKNOWN"} tgAgeMs=${tgAgeMs} parseMs=${parseMs}`);
     doc.messageType = parsed?.message_type || "UNKNOWN";
     doc.parsed = parsed;
     doc.status = "PARSED";
@@ -210,7 +229,13 @@ async function handleIncomingTelegram(payload) {
         doc.exchangeOrders = [{ layer: "CLOSE_FULL", fraction: 1, response: closeRes }];
         doc.rejectionReason = closeRes?.skipped ? closeRes.reason : null;
         await doc.save();
-        io.emit("signal:update", doc);
+      io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       });
       return;
     }
@@ -237,7 +262,13 @@ async function handleIncomingTelegram(payload) {
         doc.rejectionReason = res?.ok ? null : res?.reason || "TPSL_UPDATE_FAILED";
         doc.exchangeOrders = [{ layer: doc.messageType, response: res }];
         await doc.save();
-        io.emit("signal:update", doc);
+      io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       });
       return;
     }
@@ -248,6 +279,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = open ? "POSITION_ALREADY_OPEN" : null;
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -256,6 +293,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = `NON_ENTRY_TYPE_${doc.messageType}`;
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -267,6 +310,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = `STALE_CATCHUP_SIGNAL_${Math.round(ageSec)}s`;
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -276,6 +325,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = validation.reason;
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -287,6 +342,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = "DUPLICATE_SIGNAL_COOLDOWN";
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -295,6 +356,12 @@ async function handleIncomingTelegram(payload) {
       doc.rejectionReason = runtimeState.killSwitch ? "KILL_SWITCH_ACTIVE" : "TRADING_ENABLED_FALSE";
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
       return;
     }
 
@@ -341,12 +408,24 @@ async function handleIncomingTelegram(payload) {
 
       await doc.save();
       io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
     });
   } catch (err) {
     doc.status = "REJECTED";
     doc.rejectionReason = `PIPELINE_ERROR: ${err.message}`;
     await doc.save();
-    io.emit("signal:update", doc);
+      io.emit("signal:update", doc);
+      if (doc.status === "SL_TP_VERIFIED" || doc.status === "CLOSED_FULL") {
+        notifyTradePunch(
+          `DCX ${doc.status}`,
+          `Msg #${doc.telegramMsgId} | ${parsed?.direction || ""} | TP/SL synced`
+        );
+      }
   }
 }
 
@@ -396,4 +475,5 @@ boot().catch((err) => {
   console.error("Boot failed:", err.message);
   process.exit(1);
 });
+
 

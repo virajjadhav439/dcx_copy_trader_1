@@ -23,7 +23,7 @@ function isOrderAccepted(res) {
   return Boolean(res.id || res.order_id || res.data?.id);
 }
 
-async function waitForPosition(pair, attempts = 6, delayMs = 750) {
+async function waitForPosition(pair, attempts = 6, delayMs = 300) {
   for (let i = 0; i < attempts; i++) {
     const pos = await hasOpenPosition(pair);
     const p = pos.positions?.[0];
@@ -36,6 +36,7 @@ async function waitForPosition(pair, attempts = 6, delayMs = 750) {
 }
 
 export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
+  const t0 = Date.now();
   const plan = doc.layerPlan;
   if (!plan) return { ok: false, status: "REJECTED", reason: "MISSING_LAYER_PLAN" };
 
@@ -70,14 +71,17 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
     };
   }
 
+  const tOrderStart = Date.now();
   const l1Res = await createFuturesOrder({
     side,
     orderType: "market_order",
     totalQuantity: qty,
     leverage,
     marginCurrencyShortName: "INR",
+    notification: process.env.COINDCX_ORDER_NOTIFICATION || "email_notification",
   });
-  const orders = [{ layer: 1, type: "MARKET", qty, response: l1Res }];
+  const tOrderEnd = Date.now();
+  const orders = [{ layer: 1, type: "MARKET", qty, latencyMs: tOrderEnd - tOrderStart, response: l1Res }];
 
   if (!config.tradingEnabled) {
     return {
@@ -99,6 +103,7 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
   }
 
   const position = await waitForPosition(config.coindcx.symbol);
+  const tPos = Date.now();
   if (!position?.id) {
     return {
       ok: false,
@@ -129,6 +134,10 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
     stopLossPrice,
     takeProfitPrice,
   });
+
+  console.log(
+    `[exec] msg=${doc.telegramMsgId} side=${side} qty=${qty} orderMs=${tOrderEnd - tOrderStart} posMs=${tPos - tOrderEnd} totalMs=${Date.now() - t0}`
+  );
 
   return {
     ok: true,

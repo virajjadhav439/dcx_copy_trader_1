@@ -31,7 +31,15 @@ export async function fetchActivePositions() {
   });
 }
 
-export async function createFuturesOrder({ side, orderType, price, totalQuantity, leverage, marginCurrencyShortName = "INR" }) {
+export async function createFuturesOrder({
+  side,
+  orderType,
+  price,
+  totalQuantity,
+  leverage,
+  marginCurrencyShortName = "INR",
+  notification = process.env.COINDCX_ORDER_NOTIFICATION || "email_notification",
+}) {
   if (!config.tradingEnabled) {
     return { skipped: true, reason: "TRADING_ENABLED_FALSE" };
   }
@@ -44,6 +52,7 @@ export async function createFuturesOrder({ side, orderType, price, totalQuantity
       total_quantity: Number(totalQuantity),
       leverage: Number(leverage),
       margin_currency_short_name: marginCurrencyShortName,
+      notification,
       time_in_force: orderType === "limit_order" ? "good_till_cancel" : undefined,
     },
   });
@@ -70,6 +79,7 @@ export async function setPositionTpsl({ positionId, stopLossPrice, takeProfitPri
     },
   });
 }
+
 export async function hasOpenPosition(pair) {
   const raw = await fetchActivePositions();
   const list = Array.isArray(raw)
@@ -122,6 +132,7 @@ export async function closePositionMarket({ pair = config.coindcx.symbol, fracti
       total_quantity: closeQty,
       leverage: Number(pos.leverage || config.risk.leverage),
       margin_currency_short_name: pos.margin_currency_short_name || "INR",
+      notification: process.env.COINDCX_ORDER_NOTIFICATION || "email_notification",
     },
   });
 }
