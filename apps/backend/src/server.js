@@ -11,7 +11,7 @@ import { connectMongo } from "./config/db.js";
 import { Signal } from "./models/Signal.js";
 import { startTelegramListener } from "./services/telegram/listener.js";
 import { parseTelegramMessage } from "./services/deepseek/parser.js";
-import { computeOffset, validateSignal, buildLayerPlan } from "./engine/executionEngine.js";
+import { validateSignal, buildLayerPlan } from "./engine/executionEngine.js";
 import { executeTwoLayerPlan } from "./engine/executor.js";
 import { closePositionMarket, updateOpenPositionTpsl, hasOpenPosition } from "./services/coindcx/orders.js";
 import { fetchFuturesWallets } from "./services/coindcx/client.js";
@@ -174,7 +174,6 @@ async function handleIncomingTelegram(payload) {
       String(payload.editDate ? new Date(payload.editDate).getTime() : 0) &&
     existing.rawText === payload.rawText;
 
-  // Skip only if exact same message + edit version was already processed
   if (existing && sameEdit && existing.status !== "RECEIVED") return;
 
   const { dedupKey, ...signalFields } = payload;
@@ -194,7 +193,6 @@ async function handleIncomingTelegram(payload) {
   io.emit("signal:new", doc);
 
   try {
-    // DeepSeek ALWAYS reads and classifies every message
     const parsed = await parseTelegramMessage(doc.rawText);
     doc.messageType = parsed?.message_type || "UNKNOWN";
     doc.parsed = parsed;
@@ -322,7 +320,7 @@ async function handleIncomingTelegram(payload) {
       };
 
       doc.offsetApplied = offset;
-      doc.selectedTp = Number((validation.selectedTp + offset).toFixed(2));
+      doc.selectedTp = Number(Number(validation.selectedTp).toFixed(2));
       doc.layerPlan = buildLayerPlan(capital, config.risk, parsed.direction, adjustedEntry, offset);
       doc.status = "VALIDATED";
 
@@ -398,6 +396,4 @@ boot().catch((err) => {
   console.error("Boot failed:", err.message);
   process.exit(1);
 });
-
-
 
