@@ -13,7 +13,7 @@ import { startTelegramListener } from "./services/telegram/listener.js";
 import { parseTelegramMessage } from "./services/deepseek/parser.js";
 import { computeOffset, validateSignal, buildLayerPlan } from "./engine/executionEngine.js";
 import { executeTwoLayerPlan } from "./engine/executor.js";
-import { closePositionMarket,updateOpenPositionTpsl,hasOpenPosition } from "./services/coindcx/orders.js";
+import { closePositionMarket, updateOpenPositionTpsl, hasOpenPosition } from "./services/coindcx/orders.js";
 import { fetchFuturesWallets } from "./services/coindcx/client.js";
 import { getMarketOffset } from "./services/market/offsetService.js";
 
@@ -31,6 +31,15 @@ const io = new Server(server, { cors: { origin: "*" } });
 const executionLocks = new Map();
 const recentEntryFingerprints = new Map();
 const ENTRY_COOLDOWN_MS = 10 * 60 * 1000;
+const STALE_ENTRY_MAX_AGE_SEC = 600;
+
+function pruneFingerprints(now = Date.now()) {
+  for (const [key, ts] of recentEntryFingerprints.entries()) {
+    if (now - ts >= ENTRY_COOLDOWN_MS) {
+      recentEntryFingerprints.delete(key);
+    }
+  }
+}
 
 async function withSymbolLock(symbol, fn) {
   const prev = executionLocks.get(symbol) || Promise.resolve();
@@ -137,10 +146,25 @@ if (fs.existsSync(path.join(distDir, "index.html"))) {
 }
 
 async function handleIncomingTelegram(payload) {
-  const exists = await Signal.findOne({ telegramMsgId: payload.telegramMsgId }).lean();
-  if (exists) return;
+  const existing = await Signal.findOne({ telegramMsgId: payload.telegramMsgId }).lean();
+  const sameEdit =
+    existing &&
+    String(existing.editDate ? new Date(existing.editDate).getTime() : 0) ===
+      String(payload.editDate ? new Date(payload.editDate).getTime() : 0) &&
+    existing.rawText === payload.rawText;
 
-  const doc = await Signal.create({ ...payload, status: "RECEIVED" });
+  // Skip only if exact same message + edit version was already processed
+  if (existing && sameEdit && existing.status !== "RECEIVED") return;
+
+  const { dedupKey, ...signalFields } = payload;
+  const doc = existing
+    ? await Signal.findOneAndUpdate(
+        { telegramMsgId: payload.telegramMsgId },
+        { $set: { ...signalFields, status: "RECEIVED" } },
+        { new: true }
+      )
+    : await Signal.create({ ...signalFields, status: "RECEIVED" });
+
   runtimeState.lastMessage = {
     id: doc.telegramMsgId,
     at: doc.messageDate,
@@ -149,6 +173,7 @@ async function handleIncomingTelegram(payload) {
   io.emit("signal:new", doc);
 
   try {
+    // DeepSeek ALWAYS reads and classifies every message
     const parsed = await parseTelegramMessage(doc.rawText);
     doc.messageType = parsed?.message_type || "UNKNOWN";
     doc.parsed = parsed;
@@ -206,10 +231,21 @@ async function handleIncomingTelegram(payload) {
       io.emit("signal:update", doc);
       return;
     }
-    
+
     if (doc.messageType !== "NEW_SIGNAL") {
       doc.status = "IGNORED";
       doc.rejectionReason = `NON_ENTRY_TYPE_${doc.messageType}`;
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+
+    const ageSec = doc.messageDate
+      ? (Date.now() - new Date(doc.messageDate).getTime()) / 1000
+      : 0;
+    if (payload.isCatchup && ageSec > STALE_ENTRY_MAX_AGE_SEC) {
+      doc.status = "IGNORED";
+      doc.rejectionReason = `STALE_CATCHUP_SIGNAL_${Math.round(ageSec)}s`;
       await doc.save();
       io.emit("signal:update", doc);
       return;
@@ -224,11 +260,20 @@ async function handleIncomingTelegram(payload) {
       return;
     }
 
+    pruneFingerprints();
     const fingerprint = `${parsed.symbol || "XAUUSD"}:${parsed.direction}:${parsed.entry?.min}:${parsed.entry?.max}:${parsed.stop_loss}`;
     const lastSeen = recentEntryFingerprints.get(fingerprint) || 0;
     if (Date.now() - lastSeen < ENTRY_COOLDOWN_MS) {
       doc.status = "REJECTED";
       doc.rejectionReason = "DUPLICATE_SIGNAL_COOLDOWN";
+      await doc.save();
+      io.emit("signal:update", doc);
+      return;
+    }
+
+    if (runtimeState.killSwitch || !config.tradingEnabled) {
+      doc.status = runtimeState.killSwitch ? "PAUSED_KILL_SWITCH" : "SKIPPED_TRADING_DISABLED";
+      doc.rejectionReason = runtimeState.killSwitch ? "KILL_SWITCH_ACTIVE" : "TRADING_ENABLED_FALSE";
       await doc.save();
       io.emit("signal:update", doc);
       return;

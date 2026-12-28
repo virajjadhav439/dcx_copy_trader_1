@@ -1,9 +1,9 @@
 import { TelegramClient } from "teleproto";
 import { StringSession } from "teleproto/sessions/index.js";
-import { NewMessage } from "teleproto/events/index.js";
+import { NewMessage, EditedMessage } from "teleproto/events/index.js";
 import { config } from "../../config/env.js";
 
-const MAX_CATCHUP_AGE_SEC = 900;
+const CATCHUP_LIMIT = 20;
 const SEEN_MSG_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SEEN_IDS = 500;
 
@@ -20,22 +20,35 @@ function createSeenTracker() {
     }
   };
   return {
-    has(id) { prune(); return seen.has(id); },
-    mark(id) { prune(); seen.set(id, Date.now()); },
+    has(key) { prune(); return seen.has(key); },
+    mark(key) { prune(); seen.set(key, Date.now()); },
   };
+}
+
+function extractNormalizedChatId(msg) {
+  const raw =
+    msg?.chatId ??
+    msg?.peerId?.channelId ??
+    msg?.peerId?.chatId ??
+    msg?.peerId?.userId ??
+    "";
+  return String(raw).replace(/^-100/, "");
 }
 
 function normalizeMessagePayload(msg, targetGroupId, isCatchup = false) {
   if (!msg || !msg.message) return null;
-  const chatIdStr = String(msg.chatId || "").replace("-100", "");
-  const peerChannelId = String(msg.peerId?.channelId || "");
+  const chatIdStr = extractNormalizedChatId(msg);
+  const peerChannelId = String(msg.peerId?.channelId || "").replace(/^-100/, "");
   if (chatIdStr !== targetGroupId && peerChannelId !== targetGroupId) return null;
+
+  const editTs = msg.editDate ? Number(msg.editDate) : 0;
   return {
     telegramMsgId: String(msg.id),
+    dedupKey: `${msg.id}:${editTs}`,
     replyToMsgId: msg.replyTo?.replyToMsgId ? String(msg.replyTo.replyToMsgId) : null,
     senderId: msg.senderId ? String(msg.senderId) : null,
     messageDate: new Date((msg.date || Math.floor(Date.now() / 1000)) * 1000),
-    editDate: msg.editDate ? new Date(msg.editDate * 1000) : null,
+    editDate: msg.editDate ? new Date(editTs * 1000) : null,
     rawText: msg.message,
     isCatchup,
   };
@@ -93,29 +106,36 @@ export async function startTelegramListener(onMessage) {
   const targetGroupId = String(config.telegram.groupId).replace("-100", "");
   const seenTracker = createSeenTracker();
 
+  // 1. Startup catch-up: NO age drop so missed signals (like 06:39) still get logged & parsed by DeepSeek
   try {
     const peer = await resolveChannelPeer(client, config.telegram.groupId);
-    const recentMsgs = await client.getMessages(peer, { limit: 5 });
-    const nowSec = Math.floor(Date.now() / 1000);
+    const recentMsgs = await client.getMessages(peer, { limit: CATCHUP_LIMIT });
     for (const msg of [...(recentMsgs || [])].reverse()) {
       if (!msg?.id || !msg?.message) continue;
-      if (nowSec - (msg.date || 0) > MAX_CATCHUP_AGE_SEC) continue;
       const payload = normalizeMessagePayload(msg, targetGroupId, true);
-      if (!payload || seenTracker.has(payload.telegramMsgId)) continue;
-      seenTracker.mark(payload.telegramMsgId);
+      if (!payload || seenTracker.has(payload.dedupKey)) continue;
+      seenTracker.mark(payload.dedupKey);
       await onMessage(payload);
     }
   } catch (err) {
     console.warn("[telegram] startup catch-up skipped:", err?.message || err);
   }
 
+  // 2. Live new messages
   client.addEventHandler(async (event) => {
     const payload = normalizeMessagePayload(event.message, targetGroupId, false);
-    if (!payload || seenTracker.has(payload.telegramMsgId)) return;
-    seenTracker.mark(payload.telegramMsgId);
+    if (!payload || seenTracker.has(payload.dedupKey)) return;
+    seenTracker.mark(payload.dedupKey);
     await onMessage(payload);
   }, new NewMessage({}));
 
+  // 3. Edited messages (catches edits/updates if a provider modifies a signal in place)
+  client.addEventHandler(async (event) => {
+    const payload = normalizeMessagePayload(event.message, targetGroupId, false);
+    if (!payload || seenTracker.has(payload.dedupKey)) return;
+    seenTracker.mark(payload.dedupKey);
+    await onMessage(payload);
+  }, new EditedMessage({}));
+
   return client;
 }
-
