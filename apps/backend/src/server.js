@@ -94,6 +94,27 @@ app.get("/api/status", async (_req, res) => {
   res.json({ state: runtimeState, signals: recent });
 });
 
+app.get("/api/signals", async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query?.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query?.limit, 10) || 15));
+  const skip = (page - 1) * limit;
+
+  const [signals, total] = await Promise.all([
+    Signal.find().sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Signal.countDocuments(),
+  ]);
+
+  res.json({
+    signals,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  });
+});
+
 app.get("/api/offset", async (_req, res) => {
   const info = await getMarketOffset();
   runtimeState.latestOffset = info;
@@ -377,3 +398,6 @@ boot().catch((err) => {
   console.error("Boot failed:", err.message);
   process.exit(1);
 });
+
+
+

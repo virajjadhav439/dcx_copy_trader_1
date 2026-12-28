@@ -1,38 +1,71 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { io } from "socket.io-client";
 import { Activity, ShieldAlert, Radio, Database, Wallet } from "lucide-react";
 
 const apiOrigin = window.location.port === "5173" ? "http://localhost:4000" : window.location.origin;
 const socket = io(apiOrigin);
+const PAGE_SIZE = 15;
 
 export default function App() {
   const [state, setState] = useState(null);
   const [signals, setSignals] = useState([]);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalSignals, setTotalSignals] = useState(0);
+  const [loadingPage, setLoadingPage] = useState(false);
   const [closing, setClosing] = useState(false);
+
+  const fetchSignalsPage = useCallback(async (targetPage) => {
+    setLoadingPage(true);
+    try {
+      const res = await fetch(`${apiOrigin}/api/signals?page=${targetPage}&limit=${PAGE_SIZE}`);
+      const data = await res.json();
+      setSignals(data.signals || []);
+      setPage(data.pagination?.page || targetPage);
+      setTotalPages(data.pagination?.totalPages || 1);
+      setTotalSignals(data.pagination?.total ?? (data.signals?.length || 0));
+    } catch {
+      // keep existing rows on transient error
+    } finally {
+      setLoadingPage(false);
+    }
+  }, []);
 
   useEffect(() => {
     fetch(`${apiOrigin}/api/status`)
       .then((r) => r.json())
-      .then((d) => {
-        setState(d.state);
-        setSignals(d.signals || []);
-      })
+      .then((d) => setState(d.state))
       .catch(() => {});
 
-    socket.on("state:update", (s) => setState(s));
-    socket.on("heartbeat", (h) => setState(h.state));
-    socket.on("signal:new", (doc) => setSignals((prev) => [doc, ...prev].slice(0, 30)));
-    socket.on("signal:update", (doc) =>
-      setSignals((prev) => prev.map((x) => (x._id === doc._id ? doc : x)))
-    );
+    void fetchSignalsPage(page);
+  }, [page, fetchSignalsPage]);
+
+  useEffect(() => {
+    const onState = (s) => setState(s);
+    const onHeartbeat = (h) => setState(h.state);
+    const onSignalNew = () => {
+      if (page === 1) {
+        void fetchSignalsPage(1);
+      } else {
+        setTotalSignals((prev) => prev + 1);
+      }
+    };
+    const onSignalUpdate = (doc) => {
+      setSignals((prev) => prev.map((x) => (x._id === doc._id ? doc : x)));
+    };
+
+    socket.on("state:update", onState);
+    socket.on("heartbeat", onHeartbeat);
+    socket.on("signal:new", onSignalNew);
+    socket.on("signal:update", onSignalUpdate);
 
     return () => {
-      socket.off("state:update");
-      socket.off("heartbeat");
-      socket.off("signal:new");
-      socket.off("signal:update");
+      socket.off("state:update", onState);
+      socket.off("heartbeat", onHeartbeat);
+      socket.off("signal:new", onSignalNew);
+      socket.off("signal:update", onSignalUpdate);
     };
-  }, []);
+  }, [page, fetchSignalsPage]);
 
   async function toggleKillSwitch() {
     const next = !(state?.killSwitch);
@@ -149,14 +182,17 @@ export default function App() {
             <ShieldAlert className="w-5 h-5 text-zinc-600" />
             <div>
               <div className="text-xs text-zinc-500">Signals Logged</div>
-              <div className="font-medium">{signals.length}</div>
+              <div className="font-medium">{totalSignals}</div>
             </div>
           </div>
         </section>
 
         <section className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-zinc-200 font-medium text-sm">
-            Recent Telegram Signals & Decisions
+          <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
+            <span className="font-medium text-sm">Recent Telegram Signals &amp; Decisions</span>
+            <span className="text-xs text-zinc-500">
+              {totalSignals} total · Page {page} of {totalPages}
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
@@ -185,8 +221,52 @@ export default function App() {
                     <td className="py-2.5 px-4 max-w-xs truncate text-zinc-600">{s.rawText}</td>
                   </tr>
                 ))}
+                {!loadingPage && signals.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="py-6 text-center text-xs text-zinc-400">
+                      No signals logged yet.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
+          </div>
+          <div className="px-5 py-3 border-t border-zinc-200 flex items-center justify-between bg-zinc-50/60">
+            <button
+              type="button"
+              disabled={page <= 1 || loadingPage}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium border bg-white text-zinc-800 border-zinc-300 hover:bg-zinc-100 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Previous
+            </button>
+            <div className="flex items-center gap-1.5">
+              {Array.from({ length: totalPages }, (_, i) => i + 1)
+                .slice(Math.max(0, page - 3), Math.min(totalPages, page + 2))
+                .map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    disabled={loadingPage}
+                    onClick={() => setPage(p)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium border cursor-pointer ${
+                      p === page
+                        ? "bg-zinc-900 text-white border-zinc-900"
+                        : "bg-white text-zinc-700 border-zinc-300 hover:bg-zinc-100"
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+            </div>
+            <button
+              type="button"
+              disabled={page >= totalPages || loadingPage}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium border bg-white text-zinc-800 border-zinc-300 hover:bg-zinc-100 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Next
+            </button>
           </div>
         </section>
       </div>
