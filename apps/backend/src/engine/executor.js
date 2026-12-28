@@ -5,8 +5,10 @@ const PRICE_INC = 0.01;
 const QTY_INC = 0.001;
 const MIN_ORDER_QTY = 0.002;
 const MIN_LAYER_MARGIN_INR = 9;
+const SL_ROE = 0.26;
+const TP_ROE = 0.366;
 
-function roundToStep(value, step, mode = "floor") {
+function roundToStep(value, step, mode = "round") {
   const factor = Math.round(1 / step);
   const scaled = value * factor;
   const rounded =
@@ -21,11 +23,11 @@ function isOrderAccepted(res) {
   return Boolean(res.id || res.order_id || res.data?.id);
 }
 
-async function waitForPositionId(pair, attempts = 4, delayMs = 750) {
+async function waitForPosition(pair, attempts = 6, delayMs = 750) {
   for (let i = 0; i < attempts; i++) {
     const pos = await hasOpenPosition(pair);
-    const id = pos.positions?.[0]?.id;
-    if (id) return id;
+    const p = pos.positions?.[0];
+    if (p?.id) return p;
     if (i < attempts - 1) {
       await new Promise((r) => setTimeout(r, delayMs));
     }
@@ -33,7 +35,7 @@ async function waitForPositionId(pair, attempts = 4, delayMs = 750) {
   return null;
 }
 
-export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState }) {
+export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
   const plan = doc.layerPlan;
   if (!plan) return { ok: false, status: "REJECTED", reason: "MISSING_LAYER_PLAN" };
 
@@ -47,55 +49,43 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
   }
 
   const side = parsed.direction === "BUY" ? "buy" : "sell";
-  const adjustedSl = roundToStep(parsed.stop_loss + offset, PRICE_INC, "round");
-  const adjustedTp = roundToStep(doc.selectedTp, PRICE_INC, "round");
-
-  const anchorEntry =
-    parsed.direction === "SELL"
-      ? Number(parsed.entry.min) + offset
-      : Number(parsed.entry.max) + offset;
-  const refPrice = roundToStep(Number(plan.layer2?.price || anchorEntry), PRICE_INC, "round");
-
-  const leverage = Number(config.risk.leverage);
+  const leverage = Number(config.risk.leverage || 90);
   const usdtInrRate = Number(process.env.USDT_INR_RATE || 106);
 
-  const layer1Qty = roundToStep(((plan.layer1.margin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
-  const layer2Qty = roundToStep(((plan.layer2.margin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
+  const refPrice = Number(
+    runtimeState.latestOffset?.coindcxPrice ||
+      parsed.entry?.min ||
+      parsed.entry?.max ||
+      3600
+  );
 
-  if (layer1Qty < MIN_ORDER_QTY || Number(plan.layer1.margin) < MIN_LAYER_MARGIN_INR) {
+  const totalMargin = Number(plan.layer1?.margin ?? plan.totalMargin ?? 0);
+  const qty = roundToStep(((totalMargin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
+
+  if (qty < MIN_ORDER_QTY || totalMargin < MIN_LAYER_MARGIN_INR) {
     return {
       ok: false,
       status: "REJECTED",
-      reason: `LAYER1_BELOW_REAL_MIN (qty=${layer1Qty}, marginINR=${plan.layer1.margin})`,
+      reason: `ORDER_BELOW_REAL_MIN (qty=${qty}, marginINR=${totalMargin})`,
     };
   }
-
-  if (layer2Qty < MIN_ORDER_QTY || Number(plan.layer2.margin) < MIN_LAYER_MARGIN_INR) {
-    return {
-      ok: false,
-      status: "REJECTED",
-      reason: `LAYER2_BELOW_REAL_MIN (qty=${layer2Qty}, marginINR=${plan.layer2.margin})`,
-    };
-  }
-
-  const results = [];
 
   const l1Res = await createFuturesOrder({
     side,
     orderType: "market_order",
-    totalQuantity: layer1Qty,
+    totalQuantity: qty,
     leverage,
     marginCurrencyShortName: "INR",
   });
-  results.push({ layer: 1, type: "MARKET", qty: layer1Qty, response: l1Res });
+  const orders = [{ layer: 1, type: "MARKET", qty, response: l1Res }];
 
   if (!config.tradingEnabled) {
     return {
       ok: true,
       status: "VALIDATED",
       reason: "TRADING_DISABLED_DRY_RUN",
-      orders: results,
-      tpsl: { stopLoss: adjustedSl, takeProfit: adjustedTp, verified: false },
+      orders,
+      tpsl: { stopLoss: null, takeProfit: null, verified: false },
     };
   }
 
@@ -103,48 +93,48 @@ export async function executeTwoLayerPlan({ doc, parsed, offset, runtimeState })
     return {
       ok: false,
       status: "ENTRY_FAILED",
-      reason: "LAYER1_MARKET_REJECTED",
-      orders: results,
+      reason: "MARKET_ORDER_REJECTED",
+      orders,
     };
   }
 
-  const l2Res = await createFuturesOrder({
-    side,
-    orderType: "limit_order",
-    price: refPrice,
-    totalQuantity: layer2Qty,
-    leverage,
-    marginCurrencyShortName: "INR",
-  });
-  results.push({ layer: 2, type: "LIMIT", price: refPrice, qty: layer2Qty, response: l2Res });
-
-  const positionId = await waitForPositionId(config.coindcx.symbol);
-  if (!positionId) {
+  const position = await waitForPosition(config.coindcx.symbol);
+  if (!position?.id) {
     return {
       ok: false,
       status: "ENTRY_PENDING",
       reason: "POSITION_NOT_YET_CONFIRMED_FOR_TPSL",
-      orders: results,
-      tpsl: { stopLoss: adjustedSl, takeProfit: adjustedTp, verified: false },
+      orders,
+      tpsl: { stopLoss: null, takeProfit: null, verified: false },
     };
   }
 
-  const validTp =
-    (side === "sell" && adjustedTp < refPrice) || (side === "buy" && adjustedTp > refPrice)
-      ? adjustedTp
-      : undefined;
+  const fillPrice = Number(position.avg_price || position.entry_price || refPrice);
+  const slMove = fillPrice * (SL_ROE / leverage);
+  const tpMove = fillPrice * (TP_ROE / leverage);
+
+  const stopLossPrice = roundToStep(
+    side === "buy" ? fillPrice - slMove : fillPrice + slMove,
+    PRICE_INC,
+    "round"
+  );
+  const takeProfitPrice = roundToStep(
+    side === "buy" ? fillPrice + tpMove : fillPrice - tpMove,
+    PRICE_INC,
+    "round"
+  );
 
   const tpslRes = await setPositionTpsl({
-    positionId,
-    stopLossPrice: adjustedSl,
-    ...(validTp !== undefined ? { takeProfitPrice: validTp } : {}),
+    positionId: position.id,
+    stopLossPrice,
+    takeProfitPrice,
   });
 
   return {
     ok: true,
-    status: validTp !== undefined ? "SL_TP_VERIFIED" : "SL_ONLY_TP_SKIPPED",
-    reason: validTp !== undefined ? null : "TP_SIDE_MISMATCH_SKIPPED",
-    orders: results,
-    tpsl: { stopLoss: adjustedSl, takeProfit: validTp ?? null, verified: true, response: tpslRes },
+    status: "SL_TP_VERIFIED",
+    reason: null,
+    orders,
+    tpsl: { stopLoss: stopLossPrice, takeProfit: takeProfitPrice, fillPrice, verified: true, response: tpslRes },
   };
 }
