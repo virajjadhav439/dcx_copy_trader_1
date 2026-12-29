@@ -1,12 +1,15 @@
 import { config } from "../config/env.js";
-import { hasOpenPosition, createFuturesOrder, setPositionTpsl } from "../services/coindcx/orders.js";
+import {
+  hasOpenPosition,
+  createFuturesOrder,
+  setPositionTpsl,
+  updateOpenPositionTpsl,
+} from "../services/coindcx/orders.js";
 
 const PRICE_INC = 0.01;
 const QTY_INC = 0.001;
 const MIN_ORDER_QTY = 0.002;
 const MIN_LAYER_MARGIN_INR = 9;
-const SL_ROE = 0.26;
-const TP_ROE = 0.366;
 
 function roundToStep(value, step, mode = "round") {
   const factor = Math.round(1 / step);
@@ -35,7 +38,14 @@ async function waitForPosition(pair, attempts = 6, delayMs = 300) {
   return null;
 }
 
-export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
+function pickTp4Raw(parsed) {
+  const tps = Array.isArray(parsed?.take_profits) ? parsed.take_profits : [];
+  if (tps.length >= 4) return Number(tps[tps.length - 2]);
+  if (tps.length) return Number(tps[tps.length - 1]);
+  return NaN;
+}
+
+export async function executeTwoLayerPlan({ doc, parsed, offset = 6, runtimeState }) {
   const t0 = Date.now();
   const plan = doc.layerPlan;
   if (!plan) return { ok: false, status: "REJECTED", reason: "MISSING_LAYER_PLAN" };
@@ -52,36 +62,49 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
   const side = parsed.direction === "BUY" ? "buy" : "sell";
   const leverage = Number(config.risk.leverage || 90);
   const usdtInrRate = Number(process.env.USDT_INR_RATE || 106);
+  const effOffset = Number.isFinite(Number(offset)) ? Number(offset) : 6;
 
   const refPrice = Number(
     runtimeState.latestOffset?.coindcxPrice ||
-      parsed.entry?.min ||
-      parsed.entry?.max ||
+      (parsed.entry?.min != null ? parsed.entry.min + effOffset : null) ||
       3600
   );
 
-  const totalMargin = Number(plan.layer1?.margin ?? plan.totalMargin ?? 0);
-  const qty = roundToStep(((totalMargin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
+  const l1Margin = Number(plan.layer1?.margin ?? plan.totalMargin * 0.7 ?? 0);
+  const l2Margin = Number(plan.layer2?.margin ?? plan.totalMargin * 0.3 ?? 0);
 
-  if (qty < MIN_ORDER_QTY || totalMargin < MIN_LAYER_MARGIN_INR) {
+  const l1Qty = roundToStep(((l1Margin / usdtInrRate) * leverage) / Math.max(refPrice, 1), QTY_INC, "floor");
+  if (l1Qty < MIN_ORDER_QTY || l1Margin < MIN_LAYER_MARGIN_INR) {
     return {
       ok: false,
       status: "REJECTED",
-      reason: `ORDER_BELOW_REAL_MIN (qty=${qty}, marginINR=${totalMargin})`,
+      reason: `L1_BELOW_REAL_MIN (qty=${l1Qty}, marginINR=${l1Margin})`,
     };
   }
 
+  // Price-based SL & TP directly on CoinDCX scale (signal price + static offset 6, NO ROE %)
+  const rawSl = Number(parsed?.stop_loss);
+  const rawTp4 = Number.isFinite(Number(doc.selectedTp)) ? Number(doc.selectedTp) : pickTp4Raw(parsed);
+
+  const stopLossPrice = Number.isFinite(rawSl) && rawSl > 0
+    ? roundToStep(rawSl + effOffset, PRICE_INC, "round")
+    : null;
+  const takeProfitPrice = Number.isFinite(rawTp4) && rawTp4 > 0
+    ? roundToStep(rawTp4 + effOffset, PRICE_INC, "round")
+    : null;
+
+  const orders = [];
   const tOrderStart = Date.now();
   const l1Res = await createFuturesOrder({
     side,
     orderType: "market_order",
-    totalQuantity: qty,
+    totalQuantity: l1Qty,
     leverage,
     marginCurrencyShortName: "INR",
     notification: process.env.COINDCX_ORDER_NOTIFICATION || "email_notification",
   });
   const tOrderEnd = Date.now();
-  const orders = [{ layer: 1, type: "MARKET", qty, latencyMs: tOrderEnd - tOrderStart, response: l1Res }];
+  orders.push({ layer: 1, type: "MARKET", qty: l1Qty, latencyMs: tOrderEnd - tOrderStart, response: l1Res });
 
   if (!config.tradingEnabled) {
     return {
@@ -89,7 +112,7 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
       status: "VALIDATED",
       reason: "TRADING_DISABLED_DRY_RUN",
       orders,
-      tpsl: { stopLoss: null, takeProfit: null, verified: false },
+      tpsl: { stopLoss: stopLossPrice, takeProfit: takeProfitPrice, verified: false },
     };
   }
 
@@ -102,6 +125,35 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
     };
   }
 
+  // Layer 2 LIMIT order (30% margin) at favorable entry anchor + offset
+  const rawEntryAnchor =
+    side === "sell"
+      ? (parsed.entry?.min ?? parsed.entry?.max)
+      : (parsed.entry?.max ?? parsed.entry?.min);
+  const l2Price =
+    Number.isFinite(Number(plan.layer2?.price)) && Number(plan.layer2.price) > 0
+      ? roundToStep(Number(plan.layer2.price), PRICE_INC, "round")
+      : Number.isFinite(Number(rawEntryAnchor))
+        ? roundToStep(Number(rawEntryAnchor) + effOffset, PRICE_INC, "round")
+        : null;
+
+  const l2Qty = l2Price
+    ? roundToStep(((l2Margin / usdtInrRate) * leverage) / Math.max(l2Price, 1), QTY_INC, "floor")
+    : 0;
+
+  if (l2Price && l2Qty >= MIN_ORDER_QTY && l2Margin >= MIN_LAYER_MARGIN_INR) {
+    const l2Res = await createFuturesOrder({
+      side,
+      orderType: "limit_order",
+      price: l2Price,
+      totalQuantity: l2Qty,
+      leverage,
+      marginCurrencyShortName: "INR",
+      notification: process.env.COINDCX_ORDER_NOTIFICATION || "email_notification",
+    });
+    orders.push({ layer: 2, type: "LIMIT", price: l2Price, qty: l2Qty, response: l2Res });
+  }
+
   const position = await waitForPosition(config.coindcx.symbol);
   const tPos = Date.now();
   if (!position?.id) {
@@ -110,40 +162,57 @@ export async function executeTwoLayerPlan({ doc, parsed, runtimeState }) {
       status: "ENTRY_PENDING",
       reason: "POSITION_NOT_YET_CONFIRMED_FOR_TPSL",
       orders,
-      tpsl: { stopLoss: null, takeProfit: null, verified: false },
+      tpsl: { stopLoss: stopLossPrice, takeProfit: takeProfitPrice, verified: false },
     };
   }
 
-  const fillPrice = Number(position.avg_price || position.entry_price || refPrice);
-  const slMove = fillPrice * (SL_ROE / leverage);
-  const tpMove = fillPrice * (TP_ROE / leverage);
+  let tpslRes = null;
+  let verified = false;
+  if (stopLossPrice && takeProfitPrice) {
+    tpslRes = await setPositionTpsl({
+      positionId: position.id,
+      stopLossPrice,
+      takeProfitPrice,
+    });
+    verified = Boolean(tpslRes && !tpslRes.skipped && !tpslRes.error && tpslRes.ok !== false);
+  }
 
-  const stopLossPrice = roundToStep(
-    side === "buy" ? fillPrice - slMove : fillPrice + slMove,
-    PRICE_INC,
-    "round"
-  );
-  const takeProfitPrice = roundToStep(
-    side === "buy" ? fillPrice + tpMove : fillPrice - tpMove,
-    PRICE_INC,
-    "round"
-  );
-
-  const tpslRes = await setPositionTpsl({
-    positionId: position.id,
-    stopLossPrice,
-    takeProfitPrice,
-  });
+  // Watch briefly for L2 limit fill and re-sync SL/TP if position qty grows
+  const initialQty = Math.abs(Number(position.active_pos || position.size || l1Qty));
+  let resyncRes = null;
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const cur = await hasOpenPosition(config.coindcx.symbol);
+    const curPos = cur.positions?.[0];
+    if (!curPos) break;
+    const curQty = Math.abs(Number(curPos.active_pos || curPos.size || 0));
+    if (curQty > initialQty + 1e-6 && stopLossPrice && takeProfitPrice) {
+      resyncRes = await updateOpenPositionTpsl({
+        pair: config.coindcx.symbol,
+        stopLossPrice,
+        takeProfitPrice,
+      });
+      orders.push({ layer: "L2_FILL_TPSL_RESYNC", qty: curQty, response: resyncRes });
+      break;
+    }
+  }
 
   console.log(
-    `[exec] msg=${doc.telegramMsgId} side=${side} qty=${qty} orderMs=${tOrderEnd - tOrderStart} posMs=${tPos - tOrderEnd} totalMs=${Date.now() - t0}`
+    `[exec] msg=${doc.telegramMsgId} side=${side} l1Qty=${l1Qty} l2Qty=${l2Qty} sl=${stopLossPrice} tp4=${takeProfitPrice} orderMs=${tOrderEnd - tOrderStart} posMs=${tPos - tOrderEnd} totalMs=${Date.now() - t0}`
   );
 
   return {
     ok: true,
-    status: "SL_TP_VERIFIED",
-    reason: null,
+    status: verified ? "SL_TP_VERIFIED" : "ENTRY_OPEN_TPSL_PENDING",
+    reason: verified ? null : "TPSL_SKIPPED_OR_INVALID",
     orders,
-    tpsl: { stopLoss: stopLossPrice, takeProfit: takeProfitPrice, fillPrice, verified: true, response: tpslRes },
+    tpsl: {
+      stopLoss: stopLossPrice,
+      takeProfit: takeProfitPrice,
+      offsetApplied: effOffset,
+      verified,
+      response: tpslRes,
+      resyncResponse: resyncRes,
+    },
   };
 }

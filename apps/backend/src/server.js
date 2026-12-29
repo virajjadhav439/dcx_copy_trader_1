@@ -241,11 +241,12 @@ async function handleIncomingTelegram(payload) {
     }
 
     if (doc.messageType === "TP_UPDATE" || doc.messageType === "SL_UPDATE") {
-      const offsetInfo = runtimeState.latestOffset || (await getMarketOffset());
-      const offset = Number(offsetInfo?.offset || 0);
+      const offset = Number.isFinite(Number(config?.risk?.staticOffset)) ? Number(config.risk.staticOffset) : 6;
+      const tps = Array.isArray(parsed?.take_profits) ? parsed.take_profits : [];
+      const tp4OrLast = tps.length >= 4 ? tps[tps.length - 2] : tps[tps.length - 1];
       const nextTp =
-        doc.messageType === "TP_UPDATE" && Array.isArray(parsed?.take_profits) && parsed.take_profits.length
-          ? Number((parsed.take_profits[parsed.take_profits.length - 1] + offset).toFixed(2))
+        doc.messageType === "TP_UPDATE" && typeof tp4OrLast === "number"
+          ? Number((tp4OrLast + offset).toFixed(2))
           : undefined;
       const nextSl =
         doc.messageType === "SL_UPDATE" && typeof parsed?.stop_loss === "number"
@@ -366,9 +367,7 @@ async function handleIncomingTelegram(payload) {
     }
 
     await withSymbolLock(config.coindcx.symbol, async () => {
-      const marketOffset = await getMarketOffset();
-      runtimeState.latestOffset = marketOffset;
-      const offset = marketOffset.offset;
+      const offset = 6;
 
       let capital = config.risk.fallbackCapital;
       try {
@@ -475,5 +474,7 @@ boot().catch((err) => {
   console.error("Boot failed:", err.message);
   process.exit(1);
 });
+
+
 
 
